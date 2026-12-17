@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>Catch the plane</title>
+<script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<style>
+/* Catch the plane: Telegram Mini App. The world is the T1 reel's HD pixel world (launch/reelkit/pixelhd/t1.js, art bible
+   launch/telegram/style/ART.md): hand-placed pixels on one art grid, integer-scaled with hard pixels; only light (glow,
+   shafts, bloom, depth blur, vignette) is soft. Static layers are baked once per size; per frame only the kid, the plane,
+   particles and the UI are drawn. */
+html,body{margin:0;height:100%;overflow:hidden;background:#3566c4;touch-action:none;overscroll-behavior:none;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+#c{position:fixed;left:0;top:0;display:block;image-rendering:pixelated;image-rendering:crisp-edges;cursor:pointer}
+</style></head>
+<body>
+<canvas id="c" aria-label="Catch the plane game"></canvas>
+<script>
+'use strict'
+window.ERR = []
+window.addEventListener('error', e => window.ERR.push(String(e.message)))
+;(() => {
+// ================================================================ Telegram bridge (all optional) ==========
+const TG = (window.Telegram && window.Telegram.WebApp) || null
+const IN_TG = !!(TG && TG.initData)
+const ver = v => { try { return !!(TG && TG.isVersionAtLeast && TG.isVersionAtLeast(v)) } catch (e) { return false } }
+const QS = new URLSearchParams(location.search)
+const MOBILE = TG && /^(ios|android|android_x)$/.test(TG.platform || '')
+const HAPTICS = window.HAPTICS = []
+const hap = {
+  impact(st) { HAPTICS.push('impact:' + st); try { if (IN_TG && ver('6.1')) TG.HapticFeedback.impactOccurred(st); else if (!IN_TG && navigator.vibrate) navigator.vibrate(st === 'heavy' ? 30 : 12) } catch (e) {} },
+  notify(ty) { HAPTICS.push('notify:' + ty); try { if (IN_TG && ver('6.1')) TG.HapticFeedback.notificationOccurred(ty) } catch (e) {} },
+  select() { HAPTICS.push('select'); try { if (IN_TG && ver('6.1')) TG.HapticFeedback.selectionChanged() } catch (e) {} }
+}
+function tgInit() {
+  if (!TG) return
+  try { TG.ready() } catch (e) {}
+  try { TG.expand() } catch (e) {}
+  try { if (ver('7.7')) TG.disableVerticalSwipes() } catch (e) {}
+  try { if (ver('6.1')) { TG.setHeaderColor('#3566c4'); TG.setBackgroundColor('#3566c4') } } catch (e) {}
+  try { if (ver('7.10')) TG.setBottomBarColor('#245a3c') } catch (e) {}
+  const fs = QS.get('fs') // ?fs=1 forces fullscreen (e.g. Desktop), ?fs=0 keeps the normal sheet
+  try { if (IN_TG && ver('8.0') && (fs === '1' || (fs !== '0' && MOBILE))) { TG.requestFullscreen(); TG.lockOrientation() } } catch (e) {}
+  for (const ev of ['viewportChanged', 'safeAreaChanged', 'contentSafeAreaChanged', 'fullscreenChanged'])
+    try { TG.onEvent(ev, () => schedule()) } catch (e) {}
+}
+// the top of the screen that Telegram's own buttons / the notch cover, in CSS px
+function insetTop() {
+  if (!TG || !ver('8.0')) return 0
+  const a = TG.safeAreaInset || {}, b = TG.contentSafeAreaInset || {}
+  return (+a.top || 0) + (+b.top || 0)
+}
+const KEY = 'catch_the_plane_best'
+let best = 0, storage = IN_TG && ver('6.9') ? 'cloud' : 'local'
+function loadBest() {
+  try { best = Math.max(best, parseInt(localStorage.getItem(KEY), 10) || 0) } catch (e) {}
+  if (storage === 'cloud') try { TG.CloudStorage.getItem(KEY, (err, v) => { if (!err) best = Math.max(best, parseInt(v, 10) || 0) }) } catch (e) { storage = 'local' }
+}
+function saveBest() {
+  try { localStorage.setItem(KEY, String(best)) } catch (e) {}
+  if (storage === 'cloud') try { TG.CloudStorage.setItem(KEY, String(best), () => {}) } catch (e) {}
+}
+
+// ================================================================ pixel kit (from launch/reelkit/pixelhd.html) =====
+const PAL = {}, RGB = {}
+const pack = (r, g, b, a = 255) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+const hex = h => { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255] }
+function pal(o) { for (const k in o) { const c = hex(o[k]); RGB[k] = c; PAL[k] = pack(c[0], c[1], c[2]) } }
+const col = c => typeof c === 'number' ? c : PAL[c]
+const ramp = (...names) => names.map(col)
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x))
+const lerp = (a, b, x) => a + (b - a) * x
+const p = (t, a, b) => clamp((t - a) / (b - a))
+const ease = x => 1 - Math.pow(1 - x, 3), easeIO = x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2
+const backOut = x => { x = clamp(x); const c = 1.70158; return 1 + (c + 1) * Math.pow(x - 1, 3) + c * Math.pow(x - 1, 2) }
+const hash = (x, y, s = 0) => { let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(s | 0, 982451653)) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296 }
+const rnd = (n, s = 0) => hash(n * 7919, 17, s)
+function vnoise(x, y, s = 0) { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf); const a = hash(xi, yi, s), b = hash(xi + 1, yi, s), c = hash(xi, yi + 1, s), d = hash(xi + 1, yi + 1, s); return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v }
+const fbm = (x, y, s = 0) => vnoise(x, y, s) * .55 + vnoise(x * 2.1, y * 2.1, s + 7) * .3 + vnoise(x * 4.3, y * 4.3, s + 13) * .15
+const BAY = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+const bay = (x, y) => (BAY[(y & 3) * 4 + (x & 3)] + .5) / 16
+function q(r, v, x, y) { v = clamp(v); if (r.nd) return r[Math.round(v * (r.length - 1))]; const f = v * (r.length - 1), i = Math.floor(f); return r[Math.min(r.length - 1, i + (f - i > bay(x, y) ? 1 : 0))] }
+
+class Layer {
+  constructor(w, h) { this.w = w; this.h = h; this.cv = document.createElement('canvas'); this.cv.width = w; this.cv.height = h; this.cx = this.cv.getContext('2d'); this.img = this.cx.createImageData(w, h); this.buf = new Uint32Array(this.img.data.buffer); this.bb = null }
+  clear() { this.buf.fill(0); this.bb = null; return this }
+  mark(x, y) { const b = this.bb; if (b) { if (x < b[0]) b[0] = x; if (y < b[1]) b[1] = y; if (x > b[2]) b[2] = x; if (y > b[3]) b[3] = y } }
+  px(x, y, c) { x = Math.floor(x); y = Math.floor(y); if (x < 0 || y < 0 || x >= this.w || y >= this.h) return; this.buf[y * this.w + x] = c; if (this.bb) this.mark(x, y) }
+  get(x, y) { return x < 0 || y < 0 || x >= this.w || y >= this.h ? 0 : this.buf[y * this.w + x] }
+  bl(x, y, c, a) {
+    x = Math.floor(x); y = Math.floor(y); if (x < 0 || y < 0 || x >= this.w || y >= this.h || a <= 0) return
+    if (this.bb) this.mark(x, y)
+    const i = y * this.w + x, e = this.buf[i], ea = e >>> 24
+    if (!ea) { this.buf[i] = ((Math.round(clamp(a) * 255) << 24) | (c & 0xffffff)) >>> 0; return }
+    const r = (e & 255) + ((c & 255) - (e & 255)) * a, g = (e >> 8 & 255) + ((c >> 8 & 255) - (e >> 8 & 255)) * a, b = (e >> 16 & 255) + ((c >> 16 & 255) - (e >> 16 & 255)) * a
+    this.buf[i] = pack(r, g, b, Math.max(ea, Math.round(clamp(a) * 255)))
+  }
+  rect(x, y, w, h, c) { c = col(c); for (let j = Math.max(0, y | 0); j < Math.min(this.h, (y | 0) + h); j++) for (let i = Math.max(0, x | 0); i < Math.min(this.w, (x | 0) + w); i++) this.px(i, j, c) }
+  flush() { this.cx.putImageData(this.img, 0, 0); return this.cv }
+}
+// one scratch layer; only the area the last object used is cleared
+let SCR = null, scrBB = null
+function scr(L) {
+  if (!SCR || SCR.w !== L.w || SCR.h !== L.h) { SCR = new Layer(L.w, L.h); scrBB = null }
+  if (scrBB) { const W = SCR.w, x0 = Math.max(0, scrBB[0] - 1), x1 = Math.min(W - 1, scrBB[2] + 1); for (let y = Math.max(0, scrBB[1] - 1); y <= Math.min(SCR.h - 1, scrBB[3] + 1); y++) SCR.buf.fill(0, y * W + x0, y * W + x1 + 1) }
+  SCR.bb = [1e9, 1e9, -1, -1]; scrBB = SCR.bb; return SCR
+}
+function obj(L, fn, o = {}) {
+  const S = scr(L); fn(S); const b = S.bb; if (b[2] < 0) return
+  const x0 = Math.max(0, b[0] - 1), y0 = Math.max(0, b[1] - 1), x1 = Math.min(L.w - 1, b[2] + 1), y1 = Math.min(L.h - 1, b[3] + 1), W = S.w, buf = S.buf
+  if (o.rim) {
+    const oc0 = col(o.outline || 'ink'), rc = col(o.rim.c), dx = o.rim.dx, dy = o.rim.dy, a = o.rim.a ?? .65, ed = []
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const c = buf[y * W + x]; if (c && c !== oc0) { const nb = S.get(x + dx, y + dy); if (!nb || nb === oc0) ed.push(x, y) } }
+    for (let i = 0; i < ed.length; i += 2) { const k = ed[i + 1] * W + ed[i], c = buf[k]; buf[k] = pack(lerp(c & 255, rc & 255, a), lerp(c >> 8 & 255, rc >> 8 & 255, a), lerp(c >> 16 & 255, rc >> 16 & 255, a)) }
+  }
+  if (o.outline !== null) {
+    const oc = col(o.outline || 'ink'), ad = []
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (!buf[y * W + x] && (S.get(x - 1, y) || S.get(x + 1, y) || S.get(x, y - 1) || S.get(x, y + 1))) ad.push(x, y)
+    for (let i = 0; i < ad.length; i += 2) buf[ad[i + 1] * W + ad[i]] = oc
+  }
+  const a = o.alpha ?? 1
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const c = buf[y * W + x]; if (!c) continue; if (a >= 1 && (c >>> 24) === 255) L.px(x, y, c); else L.bl(x, y, c | 0xff000000, a * ((c >>> 24) / 255)) }
+}
+function shape(L, x0, y0, x1, y1, inside, shade, r) {
+  const fixed = typeof shade === 'function' ? 0 : col(shade)
+  for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(L.h - 1, y1); y++) for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(L.w - 1, x1); x++) if (inside(x, y)) L.px(x, y, fixed || q(r, shade(x, y), x, y))
+}
+function blob(L, cx, cy, rx, ry, r, o = {}) {
+  const lx = o.lx ?? .55, ly = o.ly ?? -.7, lz = .55, ln = Math.hypot(lx, ly, lz), n = o.n ?? .12, s = o.s ?? 1, fq = o.f ?? .25
+  shape(L, cx - rx, cy - ry, cx + rx, cy + ry, (x, y) => { const a = (x + .5 - cx) / rx, b = (y + .5 - cy) / ry; return a * a + b * b <= 1 }, (x, y) => {
+    const a = (x + .5 - cx) / rx, b = (y + .5 - cy) / ry, z = Math.sqrt(Math.max(0, 1 - a * a - b * b)), d = (a * lx + b * ly + z * lz) / ln
+    return lerp(o.lo ?? 0, o.hi ?? 1, d * .5 + .5) + (n ? (fbm(x * fq, y * fq, s) - .5) * n * 2 : 0)
+  }, r)
+}
+function rr(x, y, rx, ry, w, h, r) {
+  if (x < rx || y < ry || x >= rx + w || y >= ry + h) return false
+  const cx = x < rx + r ? rx + r : x >= rx + w - r ? rx + w - r - 1 : x, cy = y < ry + r ? ry + r : y >= ry + h - r ? ry + h - r - 1 : y
+  return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r + r * .6
+}
+function rrect(L, x, y, w, h, r, c) { shape(L, x, y, x + w, y + h, (i, j) => rr(i, j, x, y, w, h, r), c) }
+function tri(L, ax, ay, bx, by, cx, cy, c) {
+  c = col(c); const x0 = Math.floor(Math.min(ax, bx, cx)), x1 = Math.ceil(Math.max(ax, bx, cx)), y0 = Math.floor(Math.min(ay, by, cy)), y1 = Math.ceil(Math.max(ay, by, cy))
+  const e = (px, py, qx, qy, x, y) => (qx - px) * (y - py) - (qy - py) * (x - px), A = e(ax, ay, bx, by, cx, cy)
+  if (!A) return
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const X = x + .5, Y = y + .5, w0 = e(bx, by, cx, cy, X, Y) / A, w1 = e(cx, cy, ax, ay, X, Y) / A, w2 = e(ax, ay, bx, by, X, Y) / A; if (w0 >= 0 && w1 >= 0 && w2 >= 0) L.px(x, y, c) }
+}
+function line(L, x0, y0, x1, y1, c, a = 1) {
+  c = col(c); x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1)
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1; let err = dx + dy
+  for (let k = 0; k < 4000; k++) { a < 1 ? L.bl(x0, y0, c, a) : L.px(x0, y0, c); if (x0 === x1 && y0 === y1) break; const e2 = 2 * err; if (e2 >= dy) { err += dy; x0 += sx } if (e2 <= dx) { err += dx; y0 += sy } }
+}
+function star(L, x, y, r, c, core = 'y0') { c = col(c); for (let i = -r; i <= r; i++) { L.px(x + i, y, c); L.px(x, y + i, c) } if (r > 2) { L.px(x - 1, y - 1, c); L.px(x + 1, y - 1, c); L.px(x - 1, y + 1, c); L.px(x + 1, y + 1, c) } L.px(x, y, col(core)) }
+
+// 5x7 pixel font (UI labels only), same glyphs as the reel
+const G = { A: '0e11111f111111', B: '1e11111e11111e', C: '0e11101010110e', D: '1e11111111111e', E: '1f10101e10101f', F: '1f10101e101010', G: '0e1110171111 0f', H: '1111111f111111', I: '0e04040404040e', J: '07020202 02120c', K: '11121418141211', L: '1010101010101f', M: '111b1515111111', N: '11111915131111', O: '0e11111111110e', P: '1e11111e101010', Q: '0e111111151 20d', R: '1e11111e141211', S: '0f10100e01011e', T: '1f040404040404', U: '1111111111110e', V: '11111111110a04', W: '1111111515150a', X: '11110a040a1111', Y: '1111110a040404', Z: '1f01020408101f',
+  0: '0e11131519110e', 1: '040c040404040e', 2: '0e110102040 81f', 3: '1f020402011 10e', 4: '02060a121f0202', 5: '1f101e0101110e', 6: '0608101e11110e', 7: '1f010204080808', 8: '0e11110e11110e', 9: '0e11110f01020c',
+  a: '00000e010f110f', b: '10101619111 11e', c: '00000e1010110e', d: '01010d1311110f', e: '00000e111f100e', f: '0609081c080808', g: '000f11110f010e', h: '10101619111111', i: '04000c0404040e', k: '10101214181412', l: '0c04040404040e', m: '00001a15151111', n: '00001619111111', o: '00000e1111110e', p: '00001e11111e10', r: '00001619101010', s: '00000e100e011e', t: '08081c08080906', u: '00001111111 30d', v: '0000111111 0a04', w: '0000111115150a', y: '00001111 0f010e',
+  j: '0200060202120c', q: '00000f11110f01', x: '0000110a040a11', z: '00001f0204081f',
+  ':': '000c0c000c0c00', '.': '0000000000 0c0c', '+': '0004041f040400', '-': '0000001f000000', '!': '04040404040004', '?': '0e110102040004', ' ': '00000000000000', '·': '00000004000000' }
+for (const k in G) G[k] = G[k].replace(/ /g, '').match(/../g).map(h => parseInt(h, 16))
+const tw = (s, k = 1) => s.length * 6 * k - k
+function text(L, s, x, y, c, k = 1) {
+  c = col(c); let cx = x
+  for (const ch of s) { const g = G[ch] || G['?']; for (let j = 0; j < 7; j++) for (let i = 0; i < 5; i++) if (g[j] & (16 >> i)) for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) L.px(cx + i * k + a, y + j * k + b, c); cx += 6 * k }
+}
+function outText(L, s, x, y, c, k = 1, oc = 'ink2') { for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1], [1, 2], [0, 2], [2, 2]]) text(L, s, x + dx, y + dy, oc, k); text(L, s, x, y, c, k) }
+
+// ================================================================ palette (T1 art bible) ==========================
+pal({
+  ink: '#2a1d2e', ink2: '#160f1e', white: '#ffffff',
+  sky0: '#3566c4', s01: '#3f76d0', sky1: '#4a86dc', s12: '#5a97e4', sky2: '#6aa8ec', s23: '#7fb8f0', sky3: '#94c8f4', s34: '#acd6f4', sky4: '#c4e2f4', s45: '#e2e6dc', sky5: '#ffe8c4',
+  y0: '#fffbe8', y1: '#ffe88a', y2: '#ffc24a', y3: '#f08a2a',
+  c0: '#ffffff', c1: '#fdf3ea', c2: '#f7dccc', c3: '#e2bcc8', c4: '#b7a6cc',
+  f0: '#cfdaf2', f1: '#b4c3ea', f2: '#9cafde', f3: '#889bd0', f4: '#7688c0',
+  m0: '#a6cdb6', m1: '#82b4a6', m2: '#649a98', m3: '#4e7e88',
+  g0: '#f4ec90', g1: '#c2dc5e', g2: '#86c24c', g3: '#56a046', g4: '#367a42', g5: '#245a3c', g6: '#173e32', gl: '#0f2a26',
+  s0: '#fff6e0', s1: '#f2e0bc', s2: '#dcc296', s3: '#b8987a', s4: '#8e7064', s5: '#66505a', s6: '#44364a',
+  r0: '#ffa274', r1: '#ec6644', r2: '#b8403a', r3: '#7e2c36',
+  w0: '#eab274', w1: '#c4844c', w2: '#8e5834', w3: '#5c3828',
+  t0: '#eaf7ff', t1: '#a6dcfb', t2: '#2aabee', t3: '#1e8fd2', t4: '#166cad', t5: '#0e4a7e',
+  k0: '#ffe2c8', k1: '#f6c29c', k2: '#d68c6c', k3: '#a45a4c', blush: '#f49090',
+  h0: '#b06e3c', h1: '#7e4528', h2: '#52291c',
+  j0: '#86e6c6', j1: '#3cb59c', j2: '#248272', j3: '#185a50',
+  fs0: '#ffb46a', fs1: '#ff7840', fs2: '#d0482c',
+  p0: '#6a7ccc', p1: '#4252a0', p2: '#2c3470', bt0: '#8a5034', bt1: '#56301e',
+  pk0: '#ffd0e2', pk1: '#ff8cb6', pk2: '#d85a8c'
+})
+const SKY = ramp('sky0', 's01', 'sky1', 's12', 'sky2', 's23', 'sky3', 's34', 'sky4', 's45', 'sky5', 'y1', 'y0'), CLOUD = ramp('c4', 'c3', 'c2', 'c1', 'c0')
+const FAR = ramp('f4', 'f3', 'f2', 'f1', 'f0'), MIDH = ramp('m3', 'm2', 'm1', 'm0', 'f0')
+const LEAF = ramp('gl', 'g6', 'g5', 'g4', 'g3', 'g2', 'g1', 'g0'), GRASS = ramp('g5', 'g4', 'g3', 'g2', 'g1', 'g0')
+const STONE = ramp('s6', 's5', 's4', 's3', 's2', 's1', 's0'), GOLD = ramp('y3', 'y2', 'y1', 'y0'), GOLDT = ramp('s3', 'y3', 'y2', 'y1', 'y0')
+const ROOF = ramp('r3', 'r2', 'r1', 'r0'), PINK = ramp('pk2', 'pk1', 'pk0')
+const nd = r => (r.nd = true, r), HAIR = nd(ramp('h2', 'h1', 'h0')), JACK = nd(ramp('j3', 'j2', 'j1', 'j0')), SCARF = nd(ramp('fs2', 'fs1', 'fs0')), PANTS = nd(ramp('p2', 'p1', 'p0')), BOOT = nd(ramp('bt1', 'bt0')), SKINK = nd(ramp('k3', 'k2', 'k1', 'k0'))
+
+// ================================================================ sprites + world pieces (from t1.js) ============
+function capsule(S, x0, y0, x1, y1, r, rp, lo = .1, hi = .95) {
+  const dx = x1 - x0, dy = y1 - y0, L2 = dx * dx + dy * dy || 1
+  shape(S, Math.min(x0, x1) - r - 1, Math.min(y0, y1) - r - 1, Math.max(x0, x1) + r + 1, Math.max(y0, y1) + r + 1, (x, y) => {
+    const t = clamp(((x + .5 - x0) * dx + (y + .5 - y0) * dy) / L2), cx = x0 + dx * t, cy = y0 + dy * t; return Math.hypot(x + .5 - cx, y + .5 - cy) <= r
+  }, (x, y) => { const t = clamp(((x + .5 - x0) * dx + (y + .5 - y0) * dy) / L2), nx = (x + .5 - x0 - dx * t) / r, ny = (y + .5 - y0 - dy * t) / r; return lerp(lo, hi, .5 + .5 * (nx * .6 - ny * .8)) }, rp)
+}
+const POSE = {
+  stand: { lean: 0, fa: [.12, .05], ba: [-.12, -.05], fl: [.06, 0], bl: [-.06, 0] },
+  reach: { lean: -.05, fa: [2.2, 2.35], ba: [-1.0, -.6], fl: [1.1, -.15], bl: [-.35, -1.0], scarf: 1, long: 1 },
+  cheer: { lean: 0, fa: [2.7, 3.0], ba: [-2.7, -3.0], fl: [.15, 0], bl: [-.15, 0] }
+}
+function kidP(Lr, x, fy, t, o = {}) {
+  const P = POSE[o.pose] || POSE.stand, f = o.f || 1, k = o.k || 1, lean = P.lean
+  const ux = Math.sin(lean) * f, uy = -Math.cos(lean), H = [x, fy - 15 * k]
+  const at = (b, d) => [b[0] + ux * d * k, b[1] + uy * d * k]
+  const limb = (b, a, len) => [b[0] + Math.sin(a) * f * len * k, b[1] + Math.cos(a) * len * k]
+  const sh = at(H, 10.5), head = at(H, 20.5)
+  obj(Lr, S => {
+    const sw = Math.sin(t * 7) * 1.5, nk = at(H, 12.5), tail = []
+    for (let i = 0; i <= 6; i++) tail.push([nk[0] - f * (i * 1.7 + (P.scarf ? i * .6 : 0)) * k, nk[1] + (P.scarf ? -i * .4 : i * 1.1) * k + Math.sin(t * 8 - i * .9) * i * .35 + sw * i / 12])
+    for (let i = 0; i < 6; i++) capsule(S, ...tail[i], ...tail[i + 1], (2 - i * .2) * k, SCARF, .1, .8)
+    const bhip = [H[0] - f * 1.5 * k, H[1]], bk = limb(bhip, P.bl[0], 7), bf = limb(bk, P.bl[1], 6.5)
+    capsule(S, ...bhip, ...bk, 2.4 * k, PANTS, 0, .55); capsule(S, ...bk, ...bf, 2.2 * k, PANTS, 0, .55); capsule(S, bf[0] + f * k, bf[1], bf[0] - f * .5 * k, bf[1] - k, 2 * k, BOOT, 0, .6)
+    const bs = [sh[0] - f * 3 * k, sh[1]], be = limb(bs, P.ba[0], 5.5), bh = limb(be, P.ba[1], 5)
+    capsule(S, ...bs, ...be, 2.2 * k, JACK, 0, .5); capsule(S, ...be, ...bh, 2 * k, JACK, 0, .5); blob(S, bh[0], bh[1], 1.9 * k, 1.9 * k, SKINK, { n: 0, lo: .1, hi: .6 })
+    capsule(S, ...at(H, 2), ...at(H, 9), 5.6 * k, JACK, .1, 1)
+    const z = at(H, 1); for (let i = 0; i < 8; i++) S.px(z[0] + f * 2 * k + ux * i * k, z[1] + uy * i * k, col('j3'))
+    const fhip = [H[0] + f * 1.5 * k, H[1]], fk = limb(fhip, P.fl[0], 7), ff = limb(fk, P.fl[1], 6.5)
+    capsule(S, ...fhip, ...fk, 2.6 * k, PANTS, .2, .95); capsule(S, ...fk, ...ff, 2.4 * k, PANTS, .2, .95); capsule(S, ff[0] + f * 1.2 * k, ff[1], ff[0] - f * .5 * k, ff[1] - k, 2.1 * k, BOOT, 0, 1)
+    blob(S, ...at(H, 12.2), 5.2 * k, 2.6 * k, SCARF, { n: 0, lo: .15 })
+    const [hx, hy] = head, r = 8 * k
+    blob(S, hx, hy, r, r * .95, SKINK, { n: .05, lo: .25 })
+    shape(S, hx - r - 2, hy - r - 2, hx + r + 2, hy + r + 2, (X, Y) => {
+      const a = (X + .5 - hx) / (r + 1), b = (Y + .5 - hy) / (r + .6); if (a * a + b * b > 1) return false
+      const fx = (X + .5 - hx) * f, bang = hy - r * .25 + ((Math.floor(X / 2) % 2) ? 1 : -1) * .9 * k
+      return Y < bang - (fx > r * .45 ? -r * .15 : 0) || fx < -r * .4 || (fx < -r * .05 && Y < hy - r * .05)
+    }, (X, Y) => { const a = (X + .5 - hx) / r, b = (Y + .5 - hy) / r, band = Math.abs(Math.hypot(a + .15 * f, b + .35) - .55) < .09 ? .5 : 0; return .25 + (a * f * .3 - b * .45) + band + (fbm(X * .5, Y * .2, 3) - .5) * .4 }, HAIR)
+    const ex = hx + f * 3.2 * k, ey = hy + 1 * k
+    if (!o.blink) { const ew = k >= 1.6 ? 2 : 1, eh = Math.max(2, Math.round(2.4 * k)); S.rect(Math.round(ex), Math.round(ey) - 1, ew, eh, 'ink2'); S.px(Math.round(ex), Math.round(ey) - 1, col('white')); S.rect(Math.round(ex - f * 4 * k), Math.round(ey) - 1, ew, eh - 1, 'ink2') } else S.rect(Math.round(ex) - 1, Math.round(ey) + 1, 3, 1, 'ink2')
+    S.px(Math.round(ex + f * k), Math.round(ey) + 3, col('blush')); S.px(Math.round(ex + f * 2 * k), Math.round(ey) + 3, col('blush')); S.px(Math.round(ex - f * 6 * k), Math.round(ey) + 3, col('blush'))
+    S.px(Math.round(ex - f * 1.5 * k), Math.round(ey + 4.2 * k), col('k3')); S.px(Math.round(ex - f * .5 * k), Math.round(ey + 4.5 * k), col('k3'))
+    const fs = [sh[0] + f * 3 * k, sh[1]], fe = limb(fs, P.fa[0], P.long ? 7 : 5.5), fh = limb(fe, P.fa[1], P.long ? 6.5 : 5)
+    capsule(S, ...fs, ...fe, 2.4 * k, JACK, .25, 1); capsule(S, ...fe, ...fh, 2.2 * k, JACK, .25, 1); blob(S, fh[0], fh[1], 2.1 * k, 2.1 * k, SKINK, { n: 0, lo: .35 })
+    if (o.hand) o.hand.push(fh)
+  }, { outline: 'ink', rim: { c: 'y1', dx: 1, dy: -1, a: .6 } })
+}
+function sky(Lr, x0, y0, x1, y1, hor, sx, sy, sr) {
+  shape(Lr, x0, y0, x1, y1, () => true, (x, y) => {
+    const v = .02 + .66 * clamp((y - y0) / (hor - y0)), d = Math.hypot(x - sx, (y - sy) * 1.1) / sr
+    return v + .55 * Math.exp(-d * d * .08) + (d < 1 ? 1 : 0)
+  }, SKY)
+}
+function cloud(Lr, x, y, w, h, tail, seed) {
+  const r = Math.floor(h / 2.3)
+  obj(Lr, S => {
+    const bumps = [[.22, .5, .34], [.45, .3, .44], [.7, .42, .36], [.86, .6, .26]].map(([u, v, k]) => [x + w * u, y + h * v * .3, h * k])
+    const inside = (i, j) => rr(i, j, x, y, w, h, r) || bumps.some(([bx, by, br]) => (i - bx) ** 2 + (j - by) ** 2 < br * br) || (tail === 'l' ? (j >= y + h - 10 && j < y + h + 2 && i < x + 10 && (i - (x - 6)) >= (y + h + 2 - j) * .9) : (j >= y + h - 10 && j < y + h + 2 && i < x + w + 6 && i >= x + w - 10 && (x + w + 6 - i) >= (y + h + 2 - j) * .9))
+    shape(S, x - 8, y - h * .5, x + w + 8, y + h + 3, inside, (i, j) => .95 - ((j - y + h * .3) / h) * .42 + (fbm(i * .09, j * .12, seed) - .5) * .5 + (i - x) / w * .12, CLOUD)
+    for (let k = 0; k < 3; k++) { const ly = y + 8 + k * 7; if (ly > y + h - 8) break; const lw = Math.floor((w - 24) * (k === 2 ? .45 : .7 + rnd(k, seed) * .3)); for (let i = 0; i < lw; i++) if (hash(i, ly, seed) > .12) { S.bl(x + 12 + i, ly, col('c3'), .8); S.bl(x + 12 + i, ly + 1, col('c3'), .35) } }
+  }, { outline: null, rim: { c: 'y0', dx: 1, dy: -1, a: .7 } })
+}
+function hills(Lr, x0, x1, base, amp, fq, seed, r, toY, hi = 'y1') {
+  for (let x = x0; x <= x1; x++) {
+    const top = Math.round(base - amp * fbm(x * fq, 0, seed))
+    for (let y = top; y <= toY; y++) { const v = .82 - (y - top) / (toY - top + 1) * .7 + (fbm(x * .2, y * .2, seed + 3) - .5) * .25; Lr.px(x, y, y === top ? col(hi) : q(r, v, x, y)) }
+  }
+}
+function tree(Lr, x, gy, s, seed, rimc = 'y1') {
+  obj(Lr, S => {
+    S.rect(x - 1, gy - s * .9, 3, s * .9, 'w2'); S.rect(x - 1, gy - s * .9, 1, s * .9, 'w1')
+    for (let k = 0; k < 5; k++) {
+      const a = rnd(k, seed) * 6.28, d = k ? s * .32 : 0, rx = s * (.42 - k * .03)
+      blob(S, x + Math.cos(a) * d, gy - s * 1.15 + Math.sin(a) * d * .6 - (k === 4 ? s * .3 : 0), rx, rx * .9, LEAF, { s: seed + k, n: .22, f: .35, lo: .1, hi: .95 })
+    }
+  }, { outline: 'gl', rim: { c: rimc, dx: 1, dy: -1, a: .5 } })
+}
+function cottage(Lr, x, gy) {
+  obj(Lr, S => {
+    shape(S, x, gy - 18, x + 26, gy - 1, () => true, (i, j) => .7 + ((i - x) / 26) * .2 + (fbm(i * .3, j * .3, 4) - .5) * .2, STONE)
+    S.rect(x, gy - 18, 1, 17, 's3'); for (const i of [x + 8, x + 17]) S.rect(i, gy - 18, 1, 17, 'w2')
+    S.rect(x + 3, gy - 9, 4, 8, 'w2'); S.rect(x + 4, gy - 8, 2, 7, 'w3')
+    S.rect(x + 11, gy - 14, 5, 5, 'y1'); S.rect(x + 13, gy - 14, 1, 5, 'w2'); S.rect(x + 11, gy - 12, 5, 1, 'w2')
+    S.rect(x + 20, gy - 13, 4, 4, 'y1')
+    for (let j = 0; j < 12; j++) { const a = x - 3 + j, b = x + 29 - j; for (let i = a; i <= b; i++) S.px(i, gy - 19 - j, q(ROOF, .35 + (i - a) / (b - a + 1) * .6 + (j % 3 === 0 ? -.2 : 0), i, gy - 19 - j)) }
+    S.rect(x + 19, gy - 32, 4, 8, 's4'); S.rect(x + 19, gy - 32, 4, 1, 's2')
+  }, { outline: 'ink', rim: { c: 'y0', dx: 1, dy: -1, a: .5 } })
+}
+function smoke(Lr, x, gy, t) { for (let k = 0; k < 4; k++) { const ph = ((t * .25 + k / 4) % 1), r = 1.5 + ph * 4; blob(Lr, x + 21 + ph * 8 + Math.sin(ph * 5 + k) * 2, gy - 35 - ph * 22, r, r, CLOUD, { n: .1, lo: .5, hi: 1 }) } }
+function lamppost(Lr, x, gy) { obj(Lr, S => { S.rect(x, gy - 26, 2, 26, 'ink2'); S.rect(x - 2, gy - 2, 6, 2, 'ink2'); S.rect(x - 2, gy - 31, 6, 5, 'y1'); S.rect(x - 1, gy - 30, 4, 3, 'y0'); S.rect(x - 3, gy - 32, 8, 1, 'ink2') }, { outline: 'ink' }) }
+function ground(Lr, x0, y0, x1, y1, seed, top = .9) {
+  shape(Lr, x0, y0, x1, y1, () => true, (x, y) => top - (y - y0) / (y1 - y0) * .25 + (fbm(x * .07, y * .14, seed) - .5) * .55 + (vnoise(x * .5, y * .9, seed + 9) - .5) * .25, GRASS)
+  for (let k = 0; k < (x1 - x0) * (y1 - y0) / 70; k++) { const x = x0 + Math.floor(hash(k, 1, seed) * (x1 - x0)), y = y0 + 2 + Math.floor(hash(k, 2, seed) * (y1 - y0 - 2)); Lr.px(x, y, col('g1')); Lr.px(x, y - 1, col('g0')); Lr.px(x + 1, y + 1, col('g4')) }
+}
+function flowers(Lr, x0, y0, x1, y1, n, seed) {
+  const C = [['pk1', 'pk0'], ['y2', 'y1'], ['c0', 'c1'], ['t2', 't1']]
+  for (let k = 0; k < n; k++) { const x = x0 + Math.floor(hash(k, 5, seed) * (x1 - x0)), y = y0 + Math.floor(hash(k, 6, seed) * (y1 - y0)), c = C[Math.floor(hash(k, 7, seed) * 4)]; Lr.px(x, y + 1, col('g4')); Lr.px(x - 1, y, col(c[0])); Lr.px(x + 1, y, col(c[0])); Lr.px(x, y - 1, col(c[0])); Lr.px(x, y, col(c[1])) }
+}
+function tile(Lr, x, y, w, d, fh, seed, glow = 0) {
+  obj(Lr, S => {
+    shape(S, x, y, x + w - 1, y + d - 1, (i, j) => rr(i, j, x, y, w, d, 3), (i, j) => {
+      const u = (i - x) / w, v = (j - y) / d, edge = (i === x || j === y) ? .25 : 0, low = (j >= y + d - 2) ? -.25 : 0
+      const crack = Math.abs(fbm(i * .12, j * .25, seed) - .5) < .025 ? -.3 : 0
+      return .72 - v * .18 + u * .08 + edge + low + crack + (fbm(i * .25, j * .35, seed + 2) - .5) * .3
+    }, glow ? GOLDT : STONE)
+    shape(S, x, y + d, x + w - 1, y + d + fh - 1, (i, j) => (j < y + d + fh - 2 || (i > x + 1 && i < x + w - 2)), (i, j) => {
+      const mortar = ((i - x + (j - y - d > fh / 2 ? 6 : 0)) % 12 === 0) || j === y + d + Math.floor(fh / 2) ? -.25 : 0
+      return .32 + (i - x) / w * .1 + mortar + (fbm(i * .3, j * .3, seed + 5) - .5) * .2 - (j - y - d) / fh * .12
+    }, STONE)
+    for (let k = 0; k < 7; k++) {
+      const e = hash(k, 3, seed), side = hash(k, 4, seed) > .5, mx = side ? x + Math.floor(e * w) : x + (hash(k, 9, seed) > .5 ? 0 : w - 2), my = side ? y + d - 1 : y + Math.floor(e * d)
+      S.px(mx, my, col('g3')); S.px(mx + 1, my, col('g2')); S.px(mx, my + 1, col('g4')); if (k % 2) S.px(mx + 1, my - 1, col('g1'))
+    }
+    { const cx = x + w / 2, cy = y + d / 2; for (let a = 0; a < 48; a++) { const an = a / 48 * 6.283; if (a % 4 < 3) { S.px(cx + Math.cos(an) * w * .28, cy + Math.sin(an) * d * .3, col(glow ? 'y0' : 's3')); if (!glow) S.px(cx + Math.cos(an) * w * .28, cy + Math.sin(an) * d * .3 + 1, col('s1')) } } }
+  }, { outline: 'ink', rim: { c: 'y0', dx: 1, dy: -1, a: .45 } })
+}
+function plane(Lr, cx, cy, k, a) {
+  const R = (x, y) => [cx + (x * Math.cos(a) - y * Math.sin(a)) * k, cy + (x * Math.sin(a) + y * Math.cos(a)) * k]
+  obj(Lr, S => {
+    const A = R(-11, 0), N = R(11, -6), F = R(-2, 3), B = R(3, 8), K = R(-1, 9)
+    tri(S, ...A, ...N, ...F, 'c0'); tri(S, ...F, ...N, ...B, 't2'); tri(S, ...F, ...B, ...K, 't4')
+    line(S, ...F, ...N, 't1')
+  }, { outline: 't5', rim: { c: 'y0', dx: 1, dy: -1, a: .4 } })
+}
+function motes(Lr, x0, y0, x1, y1, t, n, seed, cs = ['y0', 'y1', 'c1']) {
+  for (let k = 0; k < n; k++) {
+    const sp = .3 + hash(k, 1, seed) * .7, x = x0 + ((hash(k, 2, seed) * (x1 - x0) + Math.sin(t * sp + k) * 6 + t * 3 * sp) % (x1 - x0)), y = y0 + ((hash(k, 3, seed) * (y1 - y0) - t * 4 * sp) % (y1 - y0) + (y1 - y0)) % (y1 - y0)
+    const tw = Math.sin(t * 3 * sp + k * 1.7); if (tw < -.3) continue
+    const c = col(cs[k % cs.length]); Lr.px(x, y, c); if (k % 5 === 0 && tw > .6) { Lr.bl(x - 1, y, c, .5); Lr.bl(x + 1, y, c, .5); Lr.bl(x, y - 1, c, .5); Lr.bl(x, y + 1, c, .5) }
+  }
+}
+function pill(Lr, x, y, w, h, fill = 'c0', shadow = 't4') { rrect(Lr, x, y + 2, w, h, Math.floor(h / 2), shadow); rrect(Lr, x, y, w, h, Math.floor(h / 2), fill) }
+function ripple(Lr, x, y, age, R = 30, sq = .45) { for (let k = 0; k < 2; k++) { const u = age * 1.6 - k * .3; if (u < 0 || u > 1) continue; const r = 4 + u * R; for (let a = 0; a < 90; a++) { const an = a / 90 * 6.283; if ((a + k) % 3) Lr.bl(x + Math.cos(an) * r, y + Math.sin(an) * r * sq, col(k ? 'y1' : 'c0'), 1 - u) } } }
+function burst(Lr, x, y, age, n = 12, len = 16, seed = 1, cs = ['y0', 'y1', 'y2']) {
+  if (age < 0 || age > .45) return; const u = age / .45
+  for (let k = 0; k < n; k++) { const an = k / n * 6.283 + rnd(k, seed) * .4, r0 = 3 + u * len, r1 = r0 + (1 - u) * 6; line(Lr, x + Math.cos(an) * r0, y + Math.sin(an) * r0, x + Math.cos(an) * r1, y + Math.sin(an) * r1, cs[k % cs.length], 1 - u * .6); if (k % 3 === 0) star(Lr, Math.round(x + Math.cos(an) * r1), Math.round(y + Math.sin(an) * r1), 2, cs[k % cs.length]) }
+}
+function dust(Lr, x, y, age, n = 6, w = 20, seed = 3) {
+  if (age < 0 || age > .6) return; const u = age / .6
+  for (let k = 0; k < n; k++) { const dx = (k / (n - 1) - .5) * w * (1 + u), r = (2 + 3 * hash(k, 1, seed)) * (1 + u * 1.2); blob(Lr, x + dx, y - u * 5 - hash(k, 2, seed) * 3, r, r * .8, CLOUD, { n: .1, lo: .3 + u * .5, hi: 1 }) }
+}
+
+// ================================================================ canvas, soft light helpers ======================
+const cv = document.getElementById('c'), ctx = cv.getContext('2d')
+const FILTER_OK = QS.get('nofilter') !== '1' && (() => { try { const c = document.createElement('canvas').getContext('2d'); c.filter = 'blur(2px)'; return c.filter === 'blur(2px)' } catch (e) { return false } })()
+const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c }
+// draw src onto c at (x,y,w,h) softened by r device px (CSS filter when the engine has it, else a downscale + smooth upscale)
+function blurDraw(c, src, x, y, w, h, r, alpha = 1, op = 'source-over') {
+  c.save(); c.globalAlpha = alpha; c.globalCompositeOperation = op
+  if (r < .4) { c.imageSmoothingEnabled = false; c.drawImage(src, x, y, w, h) }
+  else if (FILTER_OK) { c.filter = `blur(${r}px)`; c.imageSmoothingEnabled = false; c.drawImage(src, x, y, w, h) }
+  else { const f = Math.max(1.5, r * .9), t = canvas(w / f, h / f), tc = t.getContext('2d'); tc.imageSmoothingEnabled = true; tc.drawImage(src, 0, 0, t.width, t.height); c.imageSmoothingEnabled = true; c.drawImage(t, x, y, w, h) }
+  c.restore()
+}
+// sharp upscale of an art-res canvas to device res (used before a blur so the blur works on hard pixels, as in the reel)
+function up(src, w, h) { const t = canvas(w, h), c = t.getContext('2d'); c.imageSmoothingEnabled = false; c.drawImage(src, 0, 0, w, h); return t }
+function glowOn(c, x, y, r, cn, a, s, op = 'lighter') {
+  const [R, Gg, B] = RGB[cn], g = c.createRadialGradient(x * s, y * s, 0, x * s, y * s, r * s)
+  g.addColorStop(0, `rgba(${R},${Gg},${B},${a})`); g.addColorStop(.35, `rgba(${R},${Gg},${B},${a * .45})`); g.addColorStop(1, `rgba(${R},${Gg},${B},0)`)
+  c.save(); c.globalCompositeOperation = op; c.fillStyle = g; c.fillRect((x - r) * s, (y - r) * s, r * 2 * s, r * 2 * s); c.restore()
+}
+// sun shafts, drawn at 1/8 res and smoothly upscaled (soft without a blur filter)
+function raysCanvas(dw, dh, x, y, a, len, n, cn, alpha, s, seed = 4, spread = .9) {
+  const k = 8, t = canvas(dw / k, dh / k), c = t.getContext('2d'), [R, Gg, B] = RGB[cn], S = s / k
+  c.globalCompositeOperation = 'lighter'
+  for (let i = 0; i < n; i++) {
+    const aa = a + (rnd(i, seed) - .5) * spread, w = .03 + rnd(i, seed + 3) * .05, L = len * (.6 + rnd(i, seed + 5) * .4), al = alpha * (.4 + rnd(i, seed + 9) * .6)
+    const g = c.createLinearGradient(x * S, y * S, (x + Math.cos(aa) * L) * S, (y + Math.sin(aa) * L) * S)
+    g.addColorStop(0, `rgba(${R},${Gg},${B},${al})`); g.addColorStop(1, `rgba(${R},${Gg},${B},0)`)
+    c.fillStyle = g; c.beginPath(); c.moveTo(x * S, y * S); c.lineTo((x + Math.cos(aa - w) * L) * S, (y + Math.sin(aa - w) * L) * S); c.lineTo((x + Math.cos(aa + w) * L) * S, (y + Math.sin(aa + w) * L) * S); c.fill()
+  }
+  return t
+}
+// paint `src` onto c only where c already has pixels (so light added to a layer with holes stays on that layer)
+function onto(c, src, op, alpha) {
+  const W = c.canvas.width, H = c.canvas.height, t = canvas(W, H), tc = t.getContext('2d')
+  tc.imageSmoothingEnabled = true; tc.drawImage(src, 0, 0, W, H); tc.globalCompositeOperation = 'destination-in'; tc.drawImage(c.canvas, 0, 0)
+  c.save(); c.globalCompositeOperation = op; c.globalAlpha = alpha; c.drawImage(t, 0, 0); c.restore()
+}
+// copy the drawn box of a layer into a sprite {x,y,w,h,data}
+function grab(L, pad = 0) {
+  const b = L.bb; if (!b || b[2] < 0) return null
+  const x0 = Math.max(0, b[0] - 1 - pad), y0 = Math.max(0, b[1] - 1 - pad), x1 = Math.min(L.w - 1, b[2] + 1 + pad), y1 = Math.min(L.h - 1, b[3] + 1 + pad), w = x1 - x0 + 1, h = y1 - y0 + 1
+  const data = new Uint32Array(w * h); for (let y = 0; y < h; y++) data.set(L.buf.subarray((y0 + y) * L.w + x0, (y0 + y) * L.w + x0 + w), y * w)
+  return { x: x0, y: y0, w, h, data }
+}
+function blit(L, sp) { for (let y = 0; y < sp.h; y++) { const ty = sp.y + y; if (ty < 0 || ty >= L.h) continue; for (let x = 0; x < sp.w; x++) { const c = sp.data[y * sp.w + x]; if (c >>> 24) { const tx = sp.x + x; if (tx >= 0 && tx < L.w) L.buf[ty * L.w + tx] = c } } } }
+function spriteCanvas(sp) { const c = canvas(sp.w, sp.h), x = c.getContext('2d'), im = x.createImageData(sp.w, sp.h); new Uint32Array(im.data.buffer).set(sp.data); x.putImageData(im, 0, 0); return c }
+
+// ================================================================ layout (art grid follows the viewport) ===========
+let W, H, s, dpr, sc, CX, GY, TILES, TOP, sunX, sunY, bgSky, bgLand, over, CLOUDS, GOLDS, Ldyn, Lspk, Lui, spkSoft, LAY_KEY = ''
+function gridGeom(cx, top, tw0, k) {
+  const T = []; let y = top
+  for (let r = 0; r < 3; r++) {
+    const w = Math.round(tw0 + r * 4 * k), d = Math.round(w * .5), fh = Math.round(w * .2), gap = Math.round((10 + r * 2) * k)
+    for (let c = 0; c < 3; c++) T.push({ x: Math.round(cx - (3 * w + 2 * gap) / 2 + c * (w + gap)), y, w, d, fh, r, c })
+    y += d + fh + Math.round(8 * k)
+  }
+  return T
+}
+const tc = i => [TILES[i].x + TILES[i].w / 2, TILES[i].y + TILES[i].d * .6]
+const seat = (i, t) => [TILES[i].x + TILES[i].w / 2 + 3, TILES[i].y - 5 * sc + Math.sin(t * 3 + i) * 1.5]
+const hoverAt = (i, t) => [TILES[i].x + TILES[i].w / 2 + 4, TILES[i].y - 58 * sc + Math.sin(t * 3) * 2.5]
+
+function layout() {
+  const cssW = Math.max(200, window.innerWidth), cssH = Math.max(300, window.innerHeight)
+  dpr = Math.min(3, window.devicePixelRatio || 1)
+  const devW = Math.round(cssW * dpr), devH = Math.round(cssH * dpr)
+  const fit = Math.min(devW / 270, devH / 480) // ~270 art px across, like the reel's world; 1:1 only on tiny windows
+  s = Math.max(1, Math.round(fit)); if (s === 1 && fit >= 1.25) s = 2
+  W = Math.ceil(devW / s); H = Math.ceil(devH / s)
+  const key = W + 'x' + H + '@' + s
+  cv.width = W * s; cv.height = H * s; cv.style.width = (W * s / dpr) + 'px'; cv.style.height = (H * s / dpr) + 'px'
+  sc = clamp(Math.min(W / 270, H / 480), .72, 1.2)
+  TOP = Math.round(insetTop() * dpr / s)
+  CX = Math.round(W / 2)
+  const tw0 = Math.round(44 * sc)
+  const blockH = [0, 1, 2].reduce((a, r) => { const w = Math.round(tw0 + r * 4 * sc); return a + Math.round(w * .5) + Math.round(w * .2) + Math.round(8 * sc) }, 0)
+  // ground line: half way down (as in the reel), but leave room for the tiles and a strip of path below them
+  GY = Math.round(clamp(H - blockH - 8 - Math.max(100 * sc, H * .21), TOP + 150 * sc, H - blockH - 40 * sc - 8))
+  TILES = gridGeom(CX, GY + 8, tw0, sc)
+  sunX = CX + Math.round(69 * Math.min(1.2, W / 270)); sunY = GY - 136
+  if (key !== LAY_KEY) { LAY_KEY = key; bake() }
+}
+
+// ================================================================ bake the static world (once per size) ============
+function bake() {
+  const DW = W * s, DH = H * s, bl = r => r * s / 4 // blur radii are tuned for scale 4 (the reel's world)
+  const hor = GY - 40, mk = () => new Layer(W, H)
+  // --- sky ---
+  const Ls = mk(); sky(Ls, 0, 0, W - 1, GY - 10, hor, sunX, sunY, 11)
+  bgSky = up(Ls.flush(), DW, DH); const sk = bgSky.getContext('2d')
+  glowOn(sk, sunX, sunY, 70, 'y1', .5, s); glowOn(sk, sunX, sunY, 16, 'y0', .9, s)
+  const R = raysCanvas(DW, DH, sunX, sunY, 2.2, 440, 10, 'y1', .15, s)
+  sk.save(); sk.globalCompositeOperation = 'lighter'; sk.imageSmoothingEnabled = true; sk.drawImage(R, 0, 0, DW, DH); sk.restore()
+  // --- clouds: chat-bubble clouds, each its own soft sprite (they drift at different speeds) ---
+  CLOUDS = []
+  const skyTop = TOP + 40, skyBot = GY - 70, CL = [[.04, 116, 40, 'l', 3, .02, 2.2], [.58, 100, 34, 'r', 5, .2, 3.4], [.3, 64, 24, 'l', 9, .44, 4.6], [.72, 74, 24, 'r', 11, .62, 1.6], [-.12, 90, 30, 'r', 13, .8, 2.8], [.5, 60, 22, 'l', 15, 1, 3.9]]
+  const nCl = clamp(Math.round((skyBot - skyTop) / 40), 2, CL.length)
+  for (const [u, w, h, tail, seed, v, sp] of CL.slice(0, nCl)) {
+    const L = mk(); L.bb = [1e9, 1e9, -1, -1]; const y = Math.round(lerp(skyTop, skyBot, v)) - h
+    if (y < -h) continue
+    cloud(L, 40, 40, w, h, tail, seed); const g = grab(L, 4); if (!g) continue
+    const big = up(spriteCanvas(g), g.w * s, g.h * s), soft = canvas(g.w * s, g.h * s); blurDraw(soft.getContext('2d'), big, 0, 0, g.w * s, g.h * s, bl(1.5))
+    CLOUDS.push({ cv: soft, w: g.w, x0: u * W, y: y + (g.y - 40), v: sp })
+  }
+  // --- land: far hills, near ground set (trees, cottage, lamp, fence), play field ---
+  const Lfar = mk()
+  hills(Lfar, 0, W - 1, GY - 46, 24, .018, 21, FAR, GY - 18, 'f0')
+  hills(Lfar, 0, W - 1, GY - 26, 12, .03, 33, MIDH, GY - 4, 'y1')
+  const Lmid = mk(); ground(Lmid, 0, GY - 14, W - 1, GY + 10, 41, 1)
+  const trees = [[-121, 24, 1, 2], [-95, 18, 2, 6], [91, 26, 3, 4], [119, 20, 4, 8], [61, 15, 5, 0], [-31, 12, 6, 0]]
+  for (let k = 0; CX - 150 - k * 34 > -20; k++) trees.push([-150 - k * 34, 16 + rnd(k, 3) * 10, 7 + k, Math.round(rnd(k, 4) * 6)], [150 + k * 34, 16 + rnd(k, 5) * 10, 20 + k, Math.round(rnd(k, 6) * 6)])
+  for (const [dx, sz, sd, dy] of trees) tree(Lmid, CX + dx, GY - 4 + dy, sz, sd)
+  cottage(Lmid, CX - 73, GY); lamppost(Lmid, CX + 41, GY)
+  for (let x = CX - 15; x < CX + 35; x += 6) { Lmid.rect(x, GY - 8, 2, 8, 'w2'); Lmid.px(x, GY - 8, col('w0')) } Lmid.rect(CX - 15, GY - 6, 50, 1, 'w1'); Lmid.rect(CX - 15, GY - 3, 50, 1, 'w2')
+  flowers(Lmid, 0, GY - 10, W - 1, GY + 10, Math.round(40 * W / 270), 7)
+  const Lf = mk(); ground(Lf, 0, GY + 2, W - 1, H - 1, 51, .95)
+  const last = TILES[8], pTop = last.y + last.d + last.fh + Math.round(11 * sc)
+  shape(Lf, 0, pTop, W - 1, H - 1, (x, y) => { const f = (y - pTop) / 104, half = (16 + f * 40) * sc; return Math.abs(x - CX - f * 8) < half }, (x, y) => {
+    const f = (y - pTop) / 104, cs = 6 + f * 10, u = (x - CX) / cs, v = (y - pTop) / (4 + f * 6), cell = Math.abs(fbm(u * .7, v * .9, 3) - .5) < .04
+    return .62 + (fbm(x * .2, y * .3, 5) - .5) * .4 - (cell ? .35 : 0) }, STONE)
+  flowers(Lf, 0, GY + 10, W - 1, H - 8, Math.round(130 * W * (H - GY) / (270 * 230)), 8)
+  for (const t of TILES) { const sh = t.y + t.d + t.fh; for (let j = 0; j < 4; j++) for (let i = 0; i < t.w + 2; i++) if (bay(i, j) < .55 - j * .12) Lf.bl(t.x + 2 + i, sh + j, col('g6'), .6) }
+  TILES.forEach((t, i) => tile(Lf, t.x, t.y, t.w, t.d, t.fh, 60 + i, 0))
+  bgLand = canvas(DW, DH); const lc = bgLand.getContext('2d')
+  blurDraw(lc, up(Lfar.flush(), DW, DH), 0, 0, DW, DH, bl(2.5))
+  blurDraw(lc, up(Lmid.flush(), DW, DH), 0, 0, DW, DH, bl(1))
+  onto(lc, R, 'lighter', 1)
+  glowOn(lc, CX - 60, GY - 10, 14, 'y1', .5, s); glowOn(lc, CX + 42, GY - 29, 10, 'y1', .6, s)
+  lc.imageSmoothingEnabled = false; lc.drawImage(Lf.flush(), 0, 0, DW, DH)
+  // --- bloom: bright parts, thresholded and blurred at 1/8 res, screened onto both static layers ---
+  { const k = 8, bw = Math.ceil(DW / k), bh = Math.ceil(DH / k), b = canvas(bw, bh), bc = b.getContext('2d')
+    bc.imageSmoothingEnabled = true; bc.drawImage(bgSky, 0, 0, bw, bh); bc.drawImage(bgLand, 0, 0, bw, bh)
+    const im = bc.getImageData(0, 0, bw, bh), d = im.data
+    for (let i = 0; i < d.length; i += 4) for (let j = 0; j < 3; j++) d[i + j] = clamp(((d[i + j] / 255) * .62 - .5) * 2.6 + .5) * 255
+    bc.putImageData(im, 0, 0)
+    const b2 = canvas(bw / 3, bh / 3), b2c = b2.getContext('2d'); b2c.imageSmoothingEnabled = true; b2c.drawImage(b, 0, 0, b2.width, b2.height)
+    bc.clearRect(0, 0, bw, bh); bc.drawImage(b2, 0, 0, bw, bh)
+    sk.save(); sk.globalCompositeOperation = 'screen'; sk.globalAlpha = .4; sk.imageSmoothingEnabled = true; sk.drawImage(b, 0, 0, DW, DH); sk.restore()
+    onto(lc, b, 'screen', .4) }
+  // --- overlay: blurred foreground grass + flowers, the soft inner wall, vignette ---
+  over = canvas(DW, DH); const oc = over.getContext('2d')
+  const Lfg = mk()
+  for (let k = 0; k < Math.round(40 * W / 270); k++) {
+    const x0 = hash(k, 1, 77) * (W + 20) - 10, side = x0 < W * .26 || x0 > W * .74, h = ((side ? 60 : 22) + hash(k, 2, 77) * (side ? 70 : 20)) * sc, lean = (hash(k, 3, 77) - .5) * 30, wdt = 3 + hash(k, 4, 77) * 3
+    for (let j = 0; j < h; j++) { const fr = j / h, xx = x0 + lean * fr * fr, ww = Math.max(1, wdt * (1 - fr)); for (let i = 0; i < ww; i++) Lfg.px(xx + i, H - j, col(i < 1 && fr > .2 ? 'g2' : fr > .7 ? 'g3' : 'g4')) }
+  }
+  for (const [fx, fy, fr] of [[W * .09, H - 66, 10], [W * .9, H - 54, 12], [W * .76, H - 18, 7], [W * .22, H - 20, 6]]) { const r = fr * sc; for (let k = 0; k < 5; k++) { const an = k * 1.2566 + .3; blob(Lfg, fx + Math.cos(an) * r * .7, fy + Math.sin(an) * r * .7, r * .55, r * .55, PINK, { n: .1, lo: .3 }) } blob(Lfg, fx, fy, r * .35, r * .35, GOLD, { n: 0 }) }
+  blurDraw(oc, up(Lfg.flush(), DW, DH), 0, 0, DW, DH, bl(7))
+  const Lrim = mk(), rad = Math.round(28 * sc)
+  shape(Lrim, 0, 0, W - 1, H - 1, (x, y) => !rr(x, y, 6, 6, W - 12, H - 12, rad), 'c0')
+  shape(Lrim, 0, 0, W - 1, H - 1, (x, y) => !rr(x, y, 8, 8, W - 16, H - 16, rad - 2) && rr(x, y, 6, 6, W - 12, H - 12, rad), 't1')
+  const rimUp = up(Lrim.flush(), DW, DH); blurDraw(oc, rimUp, 0, 0, DW, DH, bl(10), .7); blurDraw(oc, rimUp, 0, 0, DW, DH, bl(2), .25)
+  { const g = oc.createRadialGradient(DW / 2, DH * .46, Math.min(DW, DH) * .28 + DH * .05, DW / 2, DH * .5, Math.max(DW, DH) * .72); g.addColorStop(0, 'rgba(42,24,64,0)'); g.addColorStop(1, 'rgba(42,24,64,.28)'); oc.fillStyle = g; oc.fillRect(0, 0, DW, DH) }
+  // --- the gold (target) version of each tile, as sprites ---
+  GOLDS = TILES.map((t, i) => { const L = mk(); L.bb = [1e9, 1e9, -1, -1]; tile(L, t.x, t.y, t.w, t.d, t.fh, 60 + i, 1); return grab(L) })
+  Ldyn = mk(); Lspk = mk(); Lui = mk(); spkSoft = canvas(Math.ceil(W / 2), Math.ceil(H / 2))
+  SCR = null
+}
+
+// ================================================================ game ==============================================
+const ROUND = 20
+const G0 = {
+  state: 'title', score: 0, left: ROUND, endAt: 0, newBest: false,
+  kid: { tile: 4, from: 4, to: 4, t0: -9, dur: .42, cheer: -9, f: 1 },
+  pl: { mode: 'sit', tile: 1, from: [0, 0], t0: 0, dur: .34, sitAt: 0, life: 1.6, pos: [0, 0], prev: [0, 0], ang: -.18, throwAt: 0 },
+  fx: [], buttons: [], lastCatch: -9
+}
+const g = G0
+let T = 0
+const others = (...ex) => { const a = []; for (let i = 0; i < 9; i++) if (!ex.includes(i)) a.push(i); return a }
+const pick = a => a[Math.floor(Math.random() * a.length)]
+function flyTo(i, from) { const P = g.pl; P.mode = 'fly'; P.tile = i; P.from = from || P.pos.slice(); P.t0 = T; P.dur = .34 }
+function kidJump(to) { const K = g.kid; K.from = K.tile; K.to = to; K.t0 = T; K.tile = to }
+function kidAt() { // feet point and jump phase
+  const K = g.kid, u = p(T, K.t0, K.t0 + K.dur), [ax, ay] = tc(K.from), [bx, by] = tc(K.to)
+  if (u >= 1) return { x: bx, gy: by, ky: by, jp: 0, air: false }
+  const x = lerp(ax, bx, easeIO(u)), gy = lerp(ay, by, u)
+  return { x, gy, ky: gy - Math.sin(u * Math.PI) * 30 * sc, jp: u, air: true }
+}
+function catchIt(scored) {
+  const P = g.pl, i = P.tile, t = TILES[i], cx = t.x + t.w / 2, cy = t.y + t.d / 2
+  if (scored) { g.score++; hap.impact('medium') }
+  g.fx.push({ k: 'burst', x: P.pos[0], y: P.pos[1], t0: T, seed: g.score + 3 }, { k: 'ripple', x: cx, y: cy, t0: T }, { k: 'flash', x: cx, y: cy, t0: T })
+  if (scored) g.fx.push({ k: 'plus', x: cx, y: t.y - 14 * sc, t0: T })
+  g.lastCatch = T
+  kidJump(i)
+  P.mode = 'held'; P.throwAt = T + g.kid.dur + .06
+}
+function startRound() {
+  g.state = 'play'; g.score = 0; g.left = ROUND; g.newBest = false; g.fx = []; g.pl.hover = false
+  hap.impact('light')
+  flyTo(pick(others(g.kid.tile, g.pl.tile)))
+}
+function endRound() {
+  g.state = 'end'; g.endAt = T
+  if (g.score > best) { best = g.score; g.newBest = g.score > 0; saveBest() }
+  hap.notify('success')
+  g.kid.cheer = T
+  const P = g.pl; P.mode = 'fly'; P.from = P.pos.slice(); P.t0 = T; P.dur = .6; P.tile = g.kid.tile; P.hover = true
+}
+function update(dt) {
+  const P = g.pl, K = g.kid
+  if (g.state === 'play') { g.left -= dt; if (g.left <= 0) { g.left = 0; endRound() } }
+  // plane
+  if (P.mode === 'fly' && T >= P.t0 + P.dur) { P.mode = 'sit'; P.sitAt = T; P.life = g.state === 'play' ? Math.max(.85, 1.6 - g.score * .035) : .55 }
+  if (P.mode === 'sit' && g.state !== 'end' && T > P.sitAt + P.life) {
+    if (g.state === 'play') flyTo(pick(others(P.tile, K.tile))) // too slow: it hops away
+    else if (g.state === 'title') catchIt(false)            // the title screen plays itself
+  }
+  if (P.mode === 'held' && T >= P.throwAt && g.state !== 'end') { K.cheer = T; flyTo(pick(others(K.tile)), P.pos.slice()) }
+  g.fx = g.fx.filter(f => T - f.t0 < 1.2)
+}
+function planePos() {
+  const P = g.pl, tgt = i => P.hover ? hoverAt(i, T) : seat(i, T)
+  if (P.mode === 'fly') {
+    const u = easeIO(p(T, P.t0, P.t0 + P.dur)), b = tgt(P.tile)
+    return [lerp(P.from[0], b[0], u), lerp(P.from[1], b[1], u) - Math.sin(u * Math.PI) * 26 * sc]
+  }
+  if (P.mode === 'sit') return tgt(P.tile)
+  return P.pos
+}
+
+// ================================================================ input ============================================
+function artXY(e) { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * dpr / s, (e.clientY - r.top) * dpr / s] }
+function hitTile(x, y) {
+  for (let i = 8; i >= 0; i--) { const t = TILES[i], m = 5 * sc; if (x >= t.x - m && x < t.x + t.w + m && y >= t.y - 12 * sc && y < t.y + t.d + t.fh + m) return i }
+  return -1
+}
+function tap(x, y) {
+  for (const b of g.buttons) if (x >= b.x - 4 && x < b.x + b.w + 4 && y >= b.y - 4 && y < b.y + b.h + 6) { b.press = T; b.fn(); return }
+  if (g.state !== 'play') return
+  const P = g.pl, onPlane = (P.mode === 'fly' || P.mode === 'sit') && Math.hypot(x - P.pos[0], y - P.pos[1]) < 22 * sc
+  const i = onPlane ? P.tile : hitTile(x, y)
+  if (i < 0) return
+  if ((P.mode === 'fly' || P.mode === 'sit') && i === P.tile) catchIt(true)
+  else { const t = TILES[i]; g.fx.push({ k: 'dust', x: t.x + t.w / 2, y: t.y + t.d, t0: T }); hap.impact('soft') }
+}
+cv.addEventListener('pointerdown', e => { e.preventDefault(); const [x, y] = artXY(e); tap(x, y) }, { passive: false })
+window.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && g.buttons[0]) { e.preventDefault(); g.buttons[0].fn() } })
+
+// ================================================================ render ===========================================
+function draw(L, op = 'source-over', alpha = 1, smooth = false) { ctx.save(); ctx.globalCompositeOperation = op; ctx.globalAlpha = alpha; ctx.imageSmoothingEnabled = smooth; ctx.drawImage(L.flush ? L.flush() : L, 0, 0, W * s, H * s); ctx.restore() }
+function button(Lr, label, cx, y, k, fn) {
+  const w = tw(label, k) + 22 * k / 2 + 16, h = 7 * k + 12, x = Math.round(cx - w / 2), b = { x, y, w, h, fn, press: -9 }
+  const old = g.buttons.find(o => o.label === label); if (old) b.press = old.press; b.label = label
+  const down = T - b.press < .12 ? 2 : 0
+  rrect(Lr, x - 1, y - 1, w + 2, h + 4, Math.floor(h / 2) + 1, 'ink')
+  rrect(Lr, x, y + 2, w, h, Math.floor(h / 2), 't5'); rrect(Lr, x, y + down, w, h, Math.floor(h / 2), 't2')
+  rrect(Lr, x + 3, y + 1 + down, w - 6, 2, 1, 't1')
+  text(Lr, label, Math.round(cx - tw(label, k) / 2) + 1, y + 6 + down + 1, 't5', k); text(Lr, label, Math.round(cx - tw(label, k) / 2), y + 6 + down, 'c0', k)
+  return b
+}
+function panel(Lr, x, y, w, h) { rrect(Lr, x - 1, y - 1, w + 2, h + 5, 12, 'ink'); rrect(Lr, x, y + 3, w, h, 11, 't4'); rrect(Lr, x, y, w, h, 11, 'c0'); rrect(Lr, x + 4, y + 3, w - 8, 1, 1, 't0') }
+function render() {
+  const DW = W * s, DH = H * s, P = g.pl, K = g.kid
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.imageSmoothingEnabled = false
+  ctx.drawImage(bgSky, 0, 0)
+  for (const c of CLOUDS) { const span = W + c.w + 40, x = ((c.x0 + T * c.v) % span + span) % span - c.w - 20; ctx.drawImage(c.cv, Math.round(x * s), c.y * s) }
+  ctx.drawImage(bgLand, 0, 0)
+
+  const D = Ldyn.clear(), SP = Lspk.clear()
+  // sky life: birds (little paper planes far away), windmill, chimney smoke
+  for (let k = 0; k < 5; k++) { const bx = (30 + k * 53 + T * (5 + k)) % (W + 30) - 20, by = GY - 112 + k * 10 + Math.sin(T * 2 + k) * 2, w = Math.floor(T * 6 + k) % 2; D.px(bx, by, col('f3')); D.px(bx + 1, by - 1 - w, col('f3')); D.px(bx - 1, by - 1 - w, col('f3')); D.px(bx + 2, by - 1 - w, col('f2')); D.px(bx - 2, by - 1 - w, col('f2')) }
+  { const mx = CX + 97, my = GY - 80; D.rect(mx, my, 3, 18, 'f3'); for (let b = 0; b < 4; b++) line(D, mx + 1, my, mx + 1 + Math.cos(T * 1.2 + b * 1.571) * 9, my + Math.sin(T * 1.2 + b * 1.571) * 9, 'f4') }
+  smoke(D, CX - 73, GY, T)
+  // target tile
+  const target = (P.mode === 'fly' || P.mode === 'sit') && !P.hover ? P.tile : -1
+  if (target >= 0) { blit(D, GOLDS[target]); const t = TILES[target]; blob(D, Math.round(t.x + t.w / 2), Math.round(t.y + t.d * .5), 10 * sc, 2.5 * sc, ramp('y3', 'y2'), { n: 0 }) }
+  // butterflies
+  for (let k = 0; k < 3; k++) { const bx = W * (.15 + k * .33) + Math.sin(T * .7 + k * 2) * 24, by = GY + 60 * sc + k * 37 * sc + Math.sin(T * 1.3 + k) * 10, fl = Math.floor(T * 10 + k) % 2, c = ['y1', 'pk1', 't1'][k]
+    D.px(bx, by, col('ink')); D.px(bx, by + 1, col('ink')); if (fl) { D.rect(bx - 2, by - 1, 2, 2, c); D.rect(bx + 1, by - 1, 2, 2, c) } else { D.px(bx - 1, by, col(c)); D.px(bx + 1, by, col(c)); D.px(bx - 1, by - 1, col(c)); D.px(bx + 1, by - 1, col(c)) } }
+  // kid
+  const kp = kidAt()
+  const cheering = T - K.cheer < .4 || g.state === 'end'
+  let pose = kp.air && kp.jp > .05 && kp.jp < .97 ? 'reach' : cheering && !kp.air ? 'cheer' : 'stand'
+  if (!kp.air) K.f = P.pos[0] < kp.x - 2 ? -1 : P.pos[0] > kp.x + 2 ? 1 : K.f
+  else K.f = tc(K.to)[0] < tc(K.from)[0] ? -1 : tc(K.to)[0] > tc(K.from)[0] ? 1 : K.f
+  const hop = g.state === 'end' ? Math.abs(Math.sin((T - g.endAt) * 6)) * 5 * sc : 0
+  blob(D, Math.round(kp.x), Math.round(kp.gy) + 1, (10 - Math.sin(kp.jp * Math.PI) * 3) * sc, 3 * sc, ramp('gl', 'g6'), { n: 0 })
+  const hand = []
+  kidP(D, Math.round(kp.x), Math.round(kp.ky - hop), T, { pose, f: K.f, k: 1.3 * sc, hand, blink: Math.floor(T * 10) % 37 === 0 })
+  // plane
+  if (P.mode === 'held') P.pos = hand.length ? [hand[0][0] + K.f * 12 * sc, hand[0][1] - 10 * sc] : P.pos
+  else P.pos = planePos()
+  const vx = P.pos[0] - P.prev[0], vy = P.pos[1] - P.prev[1]
+  let ang = -.18 + Math.sin(T * 2.2) * .08
+  if (P.mode === 'fly' && Math.hypot(vx, vy) > .3) ang = clamp(Math.atan2(vy, vx) + .45, -1.4, 1.4) * (vx < 0 ? .4 : 1)
+  P.ang = lerp(P.ang, ang, .35); P.prev = P.pos.slice()
+  plane(D, P.pos[0], P.pos[1], 1.75 * sc, P.ang)
+  for (let k = 0; k < 14; k++) { const ph = (T * .9 + k / 14) % 1, an = k * 2.4, x = P.pos[0] - 12 * sc - ph * 36 * sc * (k % 2 ? 1 : .6) + Math.sin(an + T) * 3, y = P.pos[1] + 6 * sc + Math.sin(ph * 6 + k) * 5 + ph * 10; const c = ph < .3 ? 'y0' : ph < .6 ? 'y1' : 'y2'; if (k % 4 === 0 && ph < .55) star(SP, Math.round(x), Math.round(y), 2, c); else SP.px(x, y, col(c)) }
+  // effects
+  for (const f of g.fx) {
+    const a = T - f.t0
+    if (f.k === 'burst') burst(SP, f.x, f.y, a, 14, 20 * sc, f.seed)
+    else if (f.k === 'ripple') ripple(D, f.x, f.y, a, 34 * sc)
+    else if (f.k === 'dust') dust(D, f.x, f.y, a, 6, 18 * sc, 5)
+  }
+  motes(SP, 0, TOP + 20, W, H - 10, T, Math.min(110, Math.round(W * H / 1300)), 3)
+
+  draw(D)
+  // light: plane glow, gold tile glow, catch flash
+  glowOn(ctx, P.pos[0], P.pos[1], 40 * sc, 'y1', .45, s); glowOn(ctx, P.pos[0], P.pos[1], 14 * sc, 'y0', .4, s)
+  if (target >= 0) { const t = TILES[target]; glowOn(ctx, t.x + t.w / 2, t.y + t.d / 2, 34 * sc, 'y2', .33 + Math.sin(T * 6) * .05, s) }
+  for (const f of g.fx) if (f.k === 'flash') { const a = 1 - p(T, f.t0, f.t0 + .45); if (a > 0) glowOn(ctx, f.x, f.y, 46 * sc, 'y0', .6 * a, s) }
+  // sparks: soft additive copy (half-res, smooth upscale) + sharp pixels
+  const sk = spkSoft.getContext('2d'); sk.globalCompositeOperation = 'copy'; sk.imageSmoothingEnabled = true; sk.drawImage(SP.flush(), 0, 0, spkSoft.width, spkSoft.height)
+  draw(spkSoft, 'lighter', .9, true); draw(SP.cv)
+  ctx.drawImage(over, 0, 0)
+
+  // ---- UI ----
+  const U = Lui.clear(); const btns = []
+  const py = TOP + Math.round(12 * sc), rx = W - 88
+  pill(U, 14, py, 74, 24); text(U, 'SCORE', 22, py + 9, 't4'); text(U, String(Math.min(99, g.score)).padStart(2, '0'), 58, py + 5, 'ink', 2)
+  const left = g.state === 'play' ? g.left : g.state === 'end' ? 0 : ROUND
+  pill(U, rx, py, 74, 24); text(U, String(Math.ceil(left)).padStart(2, '0'), rx + 8, py + 5, 'ink', 2)
+  rrect(U, rx + 36, py + 8, 30, 8, 4, 't1'); if (left > 0) rrect(U, rx + 36, py + 8, Math.max(8, Math.round(30 * left / ROUND)), 8, 4, left <= 5 ? 'y2' : 't2')
+  for (const f of g.fx) if (f.k === 'plus') { const u = (T - f.t0) / .8; if (u < 1) outText(U, '+1', Math.round(f.x - 16), Math.round(f.y - u * 12), u < .5 || Math.floor(T * 20) % 2 ? 'y1' : 'y0', 3) }
+  const pw = Math.min(W - 24, 240), px = Math.round(CX - pw / 2), panY = Math.round(lerp(py + 34, GY - 40, .42) - 30)
+  if (g.state === 'title') {
+    const k = tw('Catch the plane', 2) <= pw - 12 ? 2 : 1, ph = 7 * k + 66
+    panel(U, px, panY, pw, ph)
+    text(U, 'Catch the plane', Math.round(CX - tw('Catch the plane', k) / 2), panY + 11, 'ink', k)
+    const sub = best > 0 ? 'tap the plane · best ' + best : 'tap the plane on the tiles'
+    text(U, sub, Math.round(CX - tw(sub) / 2), panY + 15 + 7 * k, 't4')
+    btns.push(button(U, 'Play', CX, panY + ph - 32, 2, startRound))
+  } else if (g.state === 'end') {
+    ctx.save(); ctx.fillStyle = 'rgba(22,15,30,' + (.28 * p(T, g.endAt, g.endAt + .4)) + ')'; ctx.fillRect(0, 0, DW, DH); ctx.restore()
+    const u = backOut(p(T, g.endAt + .1, g.endAt + .45)), line1 = 'Score ' + g.score + ' · best ' + best
+    // one line "Score N · best M" when it fits at 2x, else the same words on two lines
+    const one = tw(line1, 2) <= pw - 12, ph = one ? 84 : 100, yy = Math.round(panY - (1 - u) * 40)
+    if (u > 0) {
+      panel(U, px, yy, pw, ph)
+      const head = g.newBest ? 'New best!' : 'Time!'
+      text(U, head, Math.round(CX - tw(head) / 2), yy + 9, g.newBest ? 'y3' : 't4')
+      if (one) text(U, line1, Math.round(CX - tw(line1, 2) / 2), yy + 21, 'ink', 2)
+      else { const a = 'Score ' + g.score, b = 'best ' + best; text(U, a, Math.round(CX - tw(a, 2) / 2), yy + 21, 'ink', 2); text(U, b, Math.round(CX - tw(b, 2) / 2), yy + 38, 't4', 2) }
+      if (T > g.endAt + .6) btns.push(button(U, 'Play again', CX, yy + ph - 32, 2, startRound))
+    }
+  }
+  g.buttons = btns
+  draw(U)
+}
+
+// ================================================================ loop + boot ======================================
+let last = 0, pending = 0
+function schedule() { clearTimeout(pending); pending = setTimeout(() => { layout() }, 120) }
+function frame(now) {
+  const dt = last ? Math.min(.05, (now - last) / 1000) : 0; last = now; T += dt
+  try { update(dt); render() } catch (e) { window.ERR.push(String(e && e.stack || e)) }
+  window.READY = true
+  requestAnimationFrame(frame)
+}
+window.addEventListener('resize', schedule)
+tgInit(); loadBest(); layout()
+g.pl.pos = seat(1, 0); g.pl.prev = g.pl.pos.slice(); g.pl.sitAt = 0
+// test / debug hooks (read-only views + a tap helper in CSS px)
+const css = (x, y) => [x * s / dpr, y * s / dpr]
+window.GAME = {
+  get state() { return g.state }, get score() { return g.score }, get best() { return best }, get left() { return g.left }, get storage() { return storage }, get inTelegram() { return IN_TG },
+  get target() { return (g.pl.mode === 'fly' || g.pl.mode === 'sit') && !g.pl.hover ? g.pl.tile : -1 },
+  get kidTile() { return g.kid.tile },
+  tilePoint(i) { const t = TILES[i]; return css(t.x + t.w / 2, t.y + t.d / 2) },
+  buttonPoint() { const b = g.buttons[0]; return b ? css(b.x + b.w / 2, b.y + b.h / 2) : null },
+  get grid() { return { W, H, s, dpr, top: TOP, filter: FILTER_OK } }
+}
+requestAnimationFrame(frame)
+})()
+</script>
+</body></html>
